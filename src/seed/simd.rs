@@ -178,7 +178,7 @@ unsafe fn eight(tabs: &[SeedTab], codes: &[u8], output: &mut Output) -> u64 {
                 );
             }
         }
-        for (i, chunk) in row.chunks_exact_mut(8).enumerate() {
+        for (i, chunk) in row.as_chunks_mut::<8>().0.iter_mut().enumerate() {
             // SAFETY: the chunk contains exactly eight u64s.
             unsafe {
                 _mm512_storeu_si512(chunk.as_mut_ptr().cast(), _mm512_add_epi64(fw[i], rv[i]))
@@ -200,7 +200,7 @@ unsafe fn four(tabs: &[SeedTab], codes: &[u16], output: &mut Output) -> u64 {
     let mut invalid = 0;
     for (tab, row) in tabs.iter().zip(output) {
         // Four independent vectors reuse the same table loads.
-        for (base, group) in row.chunks_exact_mut(16).enumerate() {
+        for (base, group) in row.as_chunks_mut::<16>().0.iter_mut().enumerate() {
             let mut fw = [_mm256_setzero_si256(); 4];
             let mut rv = fw;
             let mut bad = _mm256_setzero_si256();
@@ -231,7 +231,7 @@ unsafe fn four(tabs: &[SeedTab], codes: &[u16], output: &mut Output) -> u64 {
                 _mm256_extracti128_si256::<1>(flags),
             );
             invalid |= (_mm_movemask_epi8(bytes) as u64) << (16 * base);
-            for (i, chunk) in group.chunks_exact_mut(4).enumerate() {
+            for (i, chunk) in group.as_chunks_mut::<4>().0.iter_mut().enumerate() {
                 // SAFETY: each chunk holds exactly four u64s.
                 unsafe {
                     _mm256_storeu_si256(chunk.as_mut_ptr().cast(), _mm256_add_epi64(fw[i], rv[i]))

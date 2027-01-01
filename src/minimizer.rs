@@ -284,6 +284,46 @@ mod tests {
         }
     }
 
+    /// A gap restarts the window: no minimizer is chosen across an `N`, and
+    /// the iterator and `fold` agree on both sides of it.
+    #[test]
+    fn gap_resets_the_window() {
+        let seq = b"TACGGATCCGATNACGATTGCAAGTC";
+        let (k, w) = (4u16, 3usize);
+        let mut expected: Vec<(usize, u64)> = Vec::new();
+        let (mut base, mut skip) = (0, 0);
+        for run in seq.split(|&b| b == b'N') {
+            let hashes: Vec<u64> = NtHashBuilder::new(run)
+                .k(k)
+                .finish()
+                .unwrap()
+                .canonical()
+                .map(|(_, h)| h)
+                .collect();
+            for (start, win) in hashes.windows(w).enumerate() {
+                let min = *win.iter().min().unwrap();
+                let off = win.iter().position(|&h| h == min).unwrap();
+                if expected[skip..].last() != Some(&(base + start + off, min)) {
+                    expected.push((base + start + off, min));
+                }
+            }
+            base += run.len() + 1;
+            skip = expected.len();
+        }
+        let scan = || MinimizerBuilder::new(seq).k(k).w(w).finish().unwrap();
+        let iterated: Vec<(usize, u64)> = scan().map(|m| (m.pos, m.hash)).collect();
+        assert_eq!(iterated, expected);
+        let folded = scan().fold(Vec::new(), |mut acc, m| {
+            acc.push((m.pos, m.hash));
+            acc
+        });
+        assert_eq!(folded, expected);
+        assert!(
+            expected.iter().any(|&(pos, _)| pos > 12),
+            "no run after the gap"
+        );
+    }
+
     #[test]
     fn zero_window_errors() {
         assert_eq!(

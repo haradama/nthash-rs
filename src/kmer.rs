@@ -10,7 +10,11 @@
 //! generating extra hash values per k‑mer.
 //!
 //! Additionally, a Rust‑idiomatic **builder + iterator** facade
-//! (`NtHashBuilder` / `NtHashIter`) is provided.
+//! (`NtHashBuilder` / `NtHashIter`) is provided. Its bulk forms
+//! (`for_each_canonical`, `for_each_hash`, `canonical().fold(...)`) hash long
+//! runs of valid bases in independent SIMD lanes (AVX-512F, AVX2 or
+//! little-endian AArch64 NEON, detected at run time) and roll short runs one
+//! base at a time. Single `roll()` / `next()` calls always take the scalar path.
 
 use crate::{
     constants::*,

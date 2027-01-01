@@ -12,7 +12,7 @@ Compatibility is checked, not assumed: the test suite compares `NtHash`, `BlindN
 | Type | Use it for |
 |---|---|
 | `NtHash` / `NtHashBuilder` | contiguous k‑mers; windows containing `N` (or any other non‑ACGTU byte) are skipped |
-| `BlindNtHash` / `BlindNtHashBuilder` | streaming over pre‑cleaned input, the caller feeds each base |
+| `BlindNtHash` / `BlindNtHashBuilder` | streaming over pre‑cleaned input; the caller feeds the bases, one at a time or in chunks |
 | `SeedNtHash` / `SeedNtHashBuilder` / `SpacedSeeds` | spaced seeds (one or more `0`/`1` masks) |
 | `MinimizerBuilder` | canonical (w, k)-minimizers |
 | `ReadHasher` | many N‑free reads with one reusable hasher |
@@ -72,7 +72,7 @@ NtHashBuilder::new(seq).k(4).num_hashes(2).finish()?
 ```
 
 On fresh iterators, `for_each_canonical`, `for_each_hash`, and
-`canonical().fold(...)` can use AVX-512F, AVX2, or AArch64 NEON for long
+`canonical().fold(...)` can use AVX-512F, AVX2, or little-endian AArch64 NEON for long
 runs of A/C/G/T/U. The bulk scan switches to scalar rolling for short
 runs and resumes partially consumed iterators from their current state.
 Individual `next()` and `roll()` calls stay scalar.

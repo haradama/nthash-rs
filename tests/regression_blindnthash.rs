@@ -121,7 +121,7 @@ fn blind_chunks_preserve_stream_state() {
     let mut seq = sequence();
     seq[6600] = b'N';
     for (k, n) in [(1, 0), (3, 1), (31, 4), (65, 1), (513, 2), (514, 3)] {
-        for initial in [b'A', b'N'] {
+        for initial in *b"AN" {
             let new = || BlindNtHash::new(&vec![initial; k as usize], k, n, 0).unwrap();
             let mut scalar = new();
             let mut bulk = new();

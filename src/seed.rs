@@ -9,6 +9,11 @@
 //! is O(#care-runs). Seeds whose mask is too scattered for that to pay off fall
 //! back to an O(#care) recompute, chosen per seed.
 //!
+//! [`SeedNtHashIter::for_each_hash`] can instead hash blocks of 64 windows
+//! independently with AVX-512F, AVX2 or little-endian AArch64 NEON (detected
+//! at run time), for up to 32 masks and `k` up to 512. It keeps rolling when
+//! the masks have few run boundaries relative to their care sites.
+//!
 //! The per-seed lookup tables depend only on the masks and `k`, never on the
 //! sequence. They live in [`SpacedSeeds`], which can be built once and shared
 //! by any number of hashers via [`SeedNtHash::with_seeds`] — the right shape
@@ -97,7 +102,7 @@ struct Site {
 
 impl Site {
     fn new(off: usize, d_fwd: u32, d_rev: u32) -> Self {
-        let rotated = |d| [b'A', b'C', b'G', b'T', b'N'].map(|b| srol_table(b, d));
+        let rotated = |d| (*b"ACGTN").map(|b| srol_table(b, d));
         Self {
             off,
             fwd: rotated(d_fwd),

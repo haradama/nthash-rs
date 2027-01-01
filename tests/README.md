@@ -47,6 +47,25 @@ On these the Rust implementation is deliberately *not* compatible:
 returned the wrong k-mer (rolling back across or after an `N`, the first call on
 a fresh hasher, oversized minimizer windows, duplicate care indices).
 
+### SIMD paths
+
+The bulk entry points choose a SIMD kernel at run time. Each is compared with
+the single-step scalar roll, which the reference vectors pin down, at the
+places where the two can diverge: block and lane boundaries, gaps at aligned
+and unaligned offsets, partially consumed iterators, and every raw byte value.
+
+| Test | Bulk path under test |
+|---|---|
+| `contiguous_bulk_matches_roll` (`regression_edge_cases.rs`) | `NtHash` `for_each_canonical` / `for_each_hash` / `canonical().fold` |
+| `spaced_bulk_matches_scalar` (`regression_edge_cases.rs`) | `SeedNtHashIter::for_each_hash` |
+| `blind_bulk_matches_individual_windows`, `blind_chunks_preserve_stream_state` (`regression_blindnthash.rs`) | `BlindNtHash` bulk iteration and `roll_many` |
+| `batch_groups_match_independent_reads` (`properties.rs`) | `ReadHasher::hash_reads` |
+| `minimizer_blocks_match_brute_force_and_resume` (`properties.rs`) | `Minimizers` iteration, `for_each` and `fold` |
+
+Only the kernels the host CPU supports are executed: a machine without
+AVX-512F tests the AVX2 kernels and the scalar path, and the NEON kernels run
+only on AArch64.
+
 ## 2. Property tests (structural correctness on every input)
 
 `properties.rs` uses `proptest` to assert the invariants that hold for *all*
@@ -68,8 +87,9 @@ them, so they gate every PR in ordinary CI.
 
 ## 3. Fuzzing (robustness — no panics, no hangs)
 
-`../fuzz/` holds a `cargo-fuzz` target driving every hasher over arbitrary
-bytes, `k`, `pos`, and mask strings. Construction may return `Err`, but a panic,
+`../fuzz/` holds a `cargo-fuzz` target driving every hasher, through its
+single-step and its bulk (SIMD-capable) entry points, over arbitrary bytes,
+`k`, `pos`, and mask strings. Construction may return `Err`, but a panic,
 an out-of-bounds slice, or a non-terminating roll is a bug.
 
 ```bash
@@ -101,6 +121,10 @@ Things to know when the gate fails unexpectedly:
   warning is the one to trust.
 - Do not rely on a property test to reach a line by chance (a random `k`
   happening to be `0`, say). Give every error path a deterministic test.
+- The SIMD kernels are selected by CPU feature detection, so which lines run
+  depends on the machine: on a host without AVX-512F the AVX-512 kernels
+  show as unexecuted. `src/batch/aarch64.rs` and the NEON kernel in
+  `src/seed/simd.rs` are compiled, and therefore measured, only on AArch64.
 - Use one target directory per toolchain; objects left by another compiler
   version are picked up by the report and show as unexecuted.
 

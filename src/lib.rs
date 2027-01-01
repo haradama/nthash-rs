@@ -11,7 +11,7 @@
 //! | Type | Use it for |
 //! |---|---|
 //! | [`NtHash`] / [`NtHashBuilder`] | contiguous k‑mers; windows containing `N` (or any other non‑ACGTU byte) are skipped |
-//! | [`BlindNtHash`] / [`BlindNtHashBuilder`] | streaming over pre‑cleaned input, the caller feeds each base |
+//! | [`BlindNtHash`] / [`BlindNtHashBuilder`] | streaming over pre‑cleaned input; the caller feeds the bases, one at a time or in chunks |
 //! | [`SeedNtHash`] / [`SeedNtHashBuilder`] / [`SpacedSeeds`] | spaced seeds (one or more `0`/`1` masks) |
 //! | [`MinimizerBuilder`] / [`Minimizers`] | canonical (w, k)-minimizers |
 //! | [`ReadHasher`] | many N‑free reads with one reusable hasher |
@@ -19,6 +19,13 @@
 //! All heavy bit‑twiddling is delegated to the low‑level `tables` and
 //! `constants` modules, which mirror the reference implementation, with
 //! [`util`] providing canonicalization and hash extension.
+//!
+//! The bulk entry points (`for_each_canonical`, `for_each_hash`,
+//! `canonical().fold(...)`, [`BlindNtHash::roll_many`],
+//! [`Minimizers::for_each`] and [`ReadHasher::hash_reads`]) pick an AVX-512F,
+//! AVX2 or little-endian AArch64 NEON kernel at run time when the input is
+//! long enough to pay for it, and otherwise roll one base at a time. Both
+//! paths produce the same values in the same order.
 //!
 //! ## Example
 //!
@@ -50,7 +57,7 @@ mod tables;
 
 /// Batch canonical hashing of many reads with one reusable hasher.
 pub mod batch;
-/// Streaming hasher over pre‑cleaned input, rolled one caller‑fed base at a time.
+/// Streaming hasher over pre‑cleaned input, fed by the caller one base or one chunk at a time.
 pub mod blind;
 /// High‑level contiguous k‑mer rolling hasher.
 /// Skips over non‑ACGT bases exactly as the original reference.

@@ -6,7 +6,9 @@
 //!
 //! The hasher maintains an *exact* k‑base sliding window in a small ring
 //! buffer and lets the caller **feed the next / previous character** to move
-//! the window forward or backward.
+//! the window forward or backward. [`BlindNtHash::roll_many`] feeds a whole
+//! chunk instead and can hash a long clean chunk in SIMD lanes (AVX-512F, AVX2
+//! or little-endian AArch64 NEON, detected at run time).
 //!
 //! Heavy bit‑twiddling is delegated to the `tables` (split‑rotate) and
 //! `constants` (lookup tables) modules, plus `util::extend_hashes` for
@@ -14,7 +16,8 @@
 //!
 //! A Rust‑idiomatic **builder + iterator** facade
 //! (`BlindNtHashBuilder` / `BlindNtHashIter`) is included for ergonomic
-//! streaming over an already‑sanitised sequence.
+//! streaming over an already‑sanitised sequence. Its `for_each_canonical`,
+//! `for_each_hash` and `canonical().fold(...)` use the same kernels.
 
 use std::collections::VecDeque;
 

@@ -70,12 +70,79 @@ fuzz_target!(|input: Input| {
         h.peek_back();
     }
 
+    // The bulk traversals must stay in range and visit strictly increasing
+    // positions, whichever kernel they pick.
+    let bulk = || {
+        nthash_rs::NtHashBuilder::new(&seq)
+            .k(k)
+            .num_hashes(num_hashes)
+            .pos(pos)
+            .finish()
+    };
+    if let Ok(iter) = bulk() {
+        let mut next = 0;
+        iter.for_each_canonical(|p, hash| {
+            assert!(
+                p >= next && p + k as usize <= seq.len(),
+                "k-mer out of range"
+            );
+            next = p + 1;
+            std::hint::black_box(hash);
+        });
+    }
+    if let Ok(iter) = bulk() {
+        iter.for_each_hash(|p, hashes| {
+            assert!(p + k as usize <= seq.len(), "k-mer out of range");
+            std::hint::black_box(hashes);
+        });
+    }
+    if let Ok(iter) = bulk() {
+        std::hint::black_box(iter.canonical().fold(0u64, |acc, (_, h)| acc ^ h));
+    }
+
     // Streaming BlindNtHash: feed the bytes past the initial window.
     if let Ok(mut h) = nthash_rs::BlindNtHash::new(&seq, k, num_hashes, pos) {
         for &c in seq.iter().skip(pos.saturating_add(k as usize)) {
             h.roll(c);
             std::hint::black_box(h.hashes());
         }
+    }
+
+    // The same stream fed in chunks of uneven size, then walked back.
+    if let Ok(mut h) = nthash_rs::BlindNtHash::new(&seq, k, num_hashes, pos) {
+        let rest = &seq[pos.saturating_add(k as usize).min(seq.len())..];
+        let mut fed = 0usize;
+        for chunk in rest.chunks(w % 4099 + 1) {
+            h.roll_many(chunk, |_, hashes| {
+                fed += 1;
+                std::hint::black_box(hashes);
+            });
+        }
+        assert_eq!(fed, rest.len(), "roll_many must emit once per byte");
+        h.peek(b'A');
+        h.roll(b'C');
+        h.roll_back(b'G');
+    }
+    let blind = || {
+        nthash_rs::BlindNtHashBuilder::new(&seq)
+            .k(k)
+            .num_hashes(num_hashes)
+            .pos(pos)
+            .finish()
+    };
+    if let Ok(iter) = blind() {
+        iter.for_each_canonical(|p, hash| {
+            assert!(p + k as usize <= seq.len(), "window out of range");
+            std::hint::black_box(hash);
+        });
+    }
+    if let Ok(iter) = blind() {
+        iter.for_each_hash(|_, hashes| {
+            std::hint::black_box(hashes);
+        });
+    }
+    if let Ok(iter) = blind() {
+        std::hint::black_box(iter.canonical().fold(0u64, |acc, (_, h)| acc ^ h));
     }
 
     // Spaced-seed SeedNtHash with an arbitrary mask string.
@@ -93,12 +160,21 @@ fuzz_target!(|input: Input| {
         }
     }
 
-    // Canonical (w, k)-minimizers over the same input.
-    if let Ok(mins) = nthash_rs::MinimizerBuilder::new(&seq)
+    if let Ok(iter) = nthash_rs::SeedNtHashBuilder::new(&seq)
         .k(k)
-        .w(w)
+        .masks([mask.as_str()])
+        .num_hashes(num_hashes as usize)
+        .pos(pos)
         .finish()
     {
+        iter.for_each_hash(|p, hashes| {
+            assert!(p + k as usize <= seq.len(), "window out of range");
+            std::hint::black_box(hashes);
+        });
+    }
+
+    // Canonical (w, k)-minimizers over the same input.
+    if let Ok(mins) = nthash_rs::MinimizerBuilder::new(&seq).k(k).w(w).finish() {
         let mut n = 0;
         for m in mins {
             std::hint::black_box(m);
@@ -107,6 +183,20 @@ fuzz_target!(|input: Input| {
                 break;
             }
         }
+    }
+
+    // for_each and fold must select what the iterator selects.
+    let mins = || nthash_rs::MinimizerBuilder::new(&seq).k(k).w(w).finish();
+    if let (Ok(a), Ok(b), Ok(c)) = (mins(), mins(), mins()) {
+        let iterated: Vec<_> = a.map(|m| (m.pos, m.hash)).collect();
+        let mut each = Vec::new();
+        b.for_each(|m| each.push((m.pos, m.hash)));
+        assert_eq!(each, iterated, "for_each disagrees with the iterator");
+        let folded = c.fold(Vec::new(), |mut acc, m| {
+            acc.push((m.pos, m.hash));
+            acc
+        });
+        assert_eq!(folded, iterated, "fold disagrees with the iterator");
     }
 
     // Batch read hasher over reads of mixed lengths. A read shorter than k must
@@ -125,7 +215,10 @@ fuzz_target!(|input: Input| {
             calls += 1;
             std::hint::black_box(hash);
         });
-        assert!(res.is_ok() || calls == 0, "emitted hashes for a rejected batch");
+        assert!(
+            res.is_ok() || calls == 0,
+            "emitted hashes for a rejected batch"
+        );
         // Without the short reads the same input must be accepted.
         let long: Vec<&[u8]> = reads
             .iter()
@@ -135,4 +228,3 @@ fuzz_target!(|input: Input| {
         assert!(hasher.hash_reads(&long, |_, _, _| {}).is_ok());
     }
 });
-
