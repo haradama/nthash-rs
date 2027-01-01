@@ -1,6 +1,6 @@
 [package]
 name             = "nthash-rs"
-version          = "0.2.0"
+version          = "0.2.1"
 edition          = "2021"
 description      = "Pure‑Rust port of the ntHash rolling hash for DNA: contiguous k‑mers, spaced seeds, minimizers and batch read hashing"
 license          = "MIT"
