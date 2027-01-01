@@ -669,3 +669,46 @@ proptest! {
         }
     }
 }
+
+#[test]
+fn batch_groups_match_independent_reads() {
+    let reads = [b"ACGT".repeat(38), b"TGCA".repeat(38), b"AaCc".repeat(38)];
+    let batch: Vec<_> = reads.iter().cycle().take(17).collect();
+    let hasher = nthash_rs::ReadHasher::new(31).unwrap();
+    let mut expected = batch.iter().enumerate().flat_map(|(i, read)| {
+        nthash_rs::NtHashBuilder::new(read)
+            .k(31)
+            .finish()
+            .unwrap()
+            .canonical()
+            .map(move |(p, h)| (i, p, h))
+    });
+    hasher
+        .hash_reads(&batch, |i, p, h| {
+            assert_eq!(expected.next(), Some((i, p, h)));
+        })
+        .unwrap();
+    assert_eq!(expected.next(), None);
+}
+
+#[test]
+fn minimizer_blocks_match_brute_force_and_resume() {
+    // Tied minima crossing block boundaries, a long run for SIMD dispatch,
+    // and gaps at both aligned and unaligned positions.
+    let mut seq = b"ACGTTUGCa".repeat(600);
+    seq[129] = b'N';
+    seq[130..510].fill(b'A');
+    seq[510] = b'N';
+    seq[3002..3007].fill(b'N');
+    for w in [1, 2, 3, 10, 31, 64, 127, 512, usize::MAX] {
+        let expected = brute_minimizers(&seq, 31, w);
+        let scan = || MinimizerBuilder::new(&seq).k(31).w(w).finish().unwrap();
+        assert!(scan().map(|m| (m.pos, m.hash)).eq(expected.iter().copied()));
+        for take in [0, 1, 37] {
+            let mut iter = scan();
+            let mut got: Vec<_> = iter.by_ref().take(take).map(|m| (m.pos, m.hash)).collect();
+            iter.for_each(|m| got.push((m.pos, m.hash)));
+            assert_eq!(got, expected, "w={w}, take={take}");
+        }
+    }
+}

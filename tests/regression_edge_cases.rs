@@ -491,3 +491,146 @@ fn rna_u_hashes_like_t() {
         assert_eq!(batch(&rna), blind(dna), "ReadHasher vs BlindNtHash k={k}");
     }
 }
+
+/// The single-step roll is the oracle for all bulk traversal modes.
+#[test]
+fn contiguous_bulk_matches_roll() {
+    let mut x = 123u32;
+    let mut seq: Vec<u8> = (0..14000)
+        .map(|_| {
+            x = x.wrapping_mul(1664525).wrapping_add(1013904223);
+            b"ACGTUacgtu"[(x as usize >> 16) % 10]
+        })
+        .collect();
+    seq[2..8].fill(b'N');
+    seq[5033..5036].fill(b'N');
+    seq[9501] = 255;
+    for k in [1, 2, 3, 31, 65, 513, 514] {
+        for end in [3 + k as usize, 1000, 5033, 5036, 9650, seq.len()] {
+            let input = &seq[..end];
+            let iter = || {
+                NtHashBuilder::new(input)
+                    .pos(3)
+                    .k(k)
+                    .num_hashes(4)
+                    .finish()
+                    .unwrap()
+            };
+            let mut scalar = NtHash::new(input, k, 4, 3).unwrap();
+            iter().for_each_hash(|p, hashes| {
+                assert!(scalar.roll());
+                assert_eq!((p, hashes), (scalar.pos(), scalar.hashes()));
+            });
+            assert!(!scalar.roll());
+
+            let mut expected = iter().canonical();
+            let mut check = |p, h| assert_eq!(expected.next(), Some((p, h)));
+            iter().for_each_canonical(&mut check);
+            assert_eq!(expected.next(), None);
+
+            let mut expected = iter().canonical();
+            let first = expected.next();
+            let mut partial = iter().canonical();
+            assert_eq!(partial.next(), first);
+            partial.for_each(|v| assert_eq!(expected.next(), Some(v)));
+            assert_eq!(expected.next(), None);
+        }
+    }
+    // A masked complement index can have a nonzero seed without being an
+    // ASCII nucleotide. It must never be treated as a gap by the SIMD scan.
+    seq[3001] = 3;
+    let mut scalar = NtHash::new(&seq, 31, 1, 0).unwrap();
+    NtHashBuilder::new(&seq)
+        .k(31)
+        .finish()
+        .unwrap()
+        .canonical()
+        .for_each(|(p, h)| {
+            assert!(scalar.roll());
+            assert_eq!((p, h), (scalar.pos(), scalar.hashes()[0]));
+        });
+    assert!(!scalar.roll());
+}
+
+/// The scalar iterator is the oracle for block edges, strand codes and skips.
+#[test]
+fn spaced_bulk_matches_scalar() {
+    use nthash_rs::SeedNtHashBuilder;
+    let mut x = 13u32;
+    let mut seq: Vec<u8> = (0..6000)
+        .map(|_| {
+            x = x.wrapping_mul(1664525).wrapping_add(1013904223);
+            b"ACGTUacgtu"[(x as usize >> 16) % 10]
+        })
+        .collect();
+    let check = |seq: &[u8], masks: &[String], n: usize, consumed: usize| {
+        let k = masks[0].len() as u16;
+        let seeds = SpacedSeeds::from_masks(masks, k).unwrap();
+        let iter = || {
+            SeedNtHashBuilder::new(seq)
+                .seeds(&seeds)
+                .pos(3)
+                .num_hashes(n)
+                .finish()
+                .unwrap()
+        };
+        let mut scalar = iter();
+        let mut bulk = iter();
+        for _ in 0..consumed {
+            assert_eq!(bulk.next(), scalar.next());
+        }
+        bulk.for_each_hash(|pos, hashes| {
+            let (p, h) = scalar.next().unwrap();
+            assert_eq!(p, pos);
+            assert_eq!(h, hashes, "position {pos}, k={k}, masks={masks:?}");
+        });
+        assert_eq!(scalar.next(), None);
+    };
+    let sparse = "10".repeat(15) + "1";
+    let mixed = [sparse.clone(), "111110".repeat(5) + "1"];
+    for k in [1, 2, 3, 31, 65, 512, 513] {
+        check(&seq, &["1".repeat(k)], 3, 2);
+    }
+    for i in [5, 39, 66, 67, 95, 131, 256, 4180] {
+        seq[i] = b'N';
+    }
+    check(&seq, &["1".repeat(31)], 1, 0);
+    // Each of the two masks rejects a different lane. Check all 64 bits
+    // of the combined validity mask, including the 31/32 boundary.
+    for lane in 0..64 {
+        let mut input = [b'A'; 132];
+        input[3 + lane] = b'N';
+        // One block selects AVX2 even when AVX-512 is available.
+        check(&input[..68], &["10".into(), "01".into()], 1, 0);
+        check(&input, &["10".into(), "01".into()], 1, 0);
+    }
+    for windows in [63, 64, 65, 127, 128, 129, 255, 256, 257, 1024] {
+        let part = &seq[..windows + 33];
+        for n in [1, 3] {
+            check(part, &mixed, n, 0);
+            check(part, std::slice::from_ref(&sparse), n, 1);
+        }
+    }
+    // Very few boundaries relative to the number of care sites favor rolling.
+    check(
+        &seq,
+        &["1".repeat(30) + "0", "0".to_owned() + &"1".repeat(30)],
+        2,
+        0,
+    );
+    check(&seq, &[sparse.clone(), "0".repeat(31)], 2, 3);
+    check(&seq, &vec![sparse.clone(); 32], 1, 0);
+    check(&seq, &vec![sparse.clone(); 33], 1, 0);
+    // Exercise every raw byte, including masked complement aliases.
+    let mut block = [b'T'; 69];
+    for byte in 0..=255u8 {
+        block[34] = byte;
+        check(&block, &["101".into()], 3, 0);
+        seq[3 + 8 * byte as usize] = byte;
+    }
+    check(&seq, &["101".into()], 2, 0);
+    check(&seq[..96], &["101".into()], 1, 0);
+    check(&seq, &["1".into()], 1, 0);
+    check(&seq, &["10".repeat(256)], 1, 0);
+    check(&seq, &["0".repeat(31)], 1, 0);
+}

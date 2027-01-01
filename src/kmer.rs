@@ -588,11 +588,12 @@ impl<'a> NtHashIter<'a> {
     /// ```
     #[inline]
     pub fn for_each_hash<F: FnMut(usize, &[u64])>(mut self, mut f: F) {
-        // An exhausted hasher keeps reporting `false`, so no `done` check is
-        // needed here.
-        while self.hasher.roll() {
-            f(self.hasher.pos(), self.hasher.hashes());
-        }
+        let k = self.hasher.k as u32;
+        let mut hashes = std::mem::take(&mut self.hasher.hashes);
+        self.for_each_canonical(|pos, hash| {
+            crate::util::extend_canonical(hash, k, &mut hashes);
+            f(pos, &hashes);
+        });
     }
 
     /// Drive the hasher to completion, invoking `f(pos, canonical_hash)` for each
@@ -605,42 +606,8 @@ impl<'a> NtHashIter<'a> {
     /// `num_hashes` (always yielding exactly the canonical hash), so use it when
     /// one hash per k‑mer suffices — e.g. minimizers, sketching, membership.
     #[inline]
-    pub fn for_each_canonical<F: FnMut(usize, u64)>(mut self, mut f: F) {
-        let h = &mut self.hasher;
-        let seq = h.seq;
-        let k = h.k as usize;
-        let last = seq.len() - k; // last valid k-mer start index
-
-        // Prime once: position on the first valid k-mer (or, for a hasher that
-        // was already rolled, step to the next one — which also ends the
-        // traversal right here if it is exhausted). This hoists the
-        // `initialized` check out of the hot loop below, leaving a tight roll
-        // with each byte read exactly once.
-        if !h.advance() {
-            return;
-        }
-        // Keep the rolling state in locals so it lives in registers for the whole
-        // traversal; the hasher itself is not touched again.
-        let consts = &h.consts;
-        let (mut pos, mut fwd, mut rev) = (h.pos, h.fwd_hash, h.rev_hash);
-        loop {
-            f(pos, canonical(fwd, rev));
-            if pos >= last {
-                return;
-            }
-            let incoming = seq[pos + k];
-            if SEED_TAB[incoming as usize] == SEED_N {
-                // N-skip: jump past the ambiguous base and re-init, exactly as
-                // `roll` does; the loop top then emits the next run's first k-mer.
-                match resume_after(seq, h.k, pos + k) {
-                    Some(next) => (pos, fwd, rev) = next,
-                    None => return,
-                }
-                continue;
-            }
-            (fwd, rev) = consts.roll(fwd, rev, seq[pos], incoming);
-            pos += 1;
-        }
+    pub fn for_each_canonical<F: FnMut(usize, u64)>(self, f: F) {
+        self.canonical().drive(f);
     }
 }
 
@@ -687,6 +654,119 @@ enum CanonicalState {
     Done,
 }
 
+// Test whole blocks without early exits so LLVM can vectorize the scan.
+// Only the first failing block and the final tail need byte-wise inspection.
+pub(crate) fn base_run_len(seq: &[u8]) -> usize {
+    let mut rest = seq;
+    while let Some(block) = rest.first_chunk::<32>() {
+        let mut valid = true;
+        for b in block {
+            let c = b | 32;
+            valid &= (c == b'a') | (c == b'c') | (c == b'g') | (c == b't') | (c == b'u');
+        }
+        if !valid {
+            break;
+        }
+        rest = &rest[32..];
+    }
+    seq.len() - rest.len()
+        + rest
+            .iter()
+            .position(|&b| CONVERT_TAB[b as usize] == 255)
+            .unwrap_or(rest.len())
+}
+
+// Cover the cost of validating a run and initializing independent SIMD lanes.
+pub(crate) const MIN_SIMD_STEPS: usize = 1024;
+
+impl NtHashCanonicalIter<'_> {
+    // Keep SIMD dispatch and its workspace out of the scalar rolling loop.
+    #[inline(never)]
+    fn drive_long(&self, f: &mut impl FnMut(usize, u64)) -> Option<(usize, u64, u64)> {
+        let seq = self.seq;
+        let k = self.k as usize;
+        let (mut pos, mut fwd, mut rev) = (self.pos, self.fwd, self.rev);
+        if let Some(batch) = crate::ReadHasher::for_long_run(self.k, &self.consts) {
+            loop {
+                let run = &seq[pos..];
+                let len = base_run_len(run);
+                // Masked complement indices are also nonzero in SEED_TAB.
+                // Keep the scalar semantics when such a byte is encountered.
+                // A short run suggests frequent gaps: avoid scanning twice.
+                if len < k + MIN_SIMD_STEPS
+                    || (len < run.len() && SEED_TAB[run[len] as usize] != SEED_N)
+                {
+                    break;
+                }
+                batch
+                    .hash_reads(&[&run[..len]], |_, i, hash| f(pos + i, hash))
+                    .expect("validated run is at least k bases long");
+                if len == run.len() {
+                    return None;
+                }
+                let next = resume_after(seq, self.k, pos + len)?;
+                (pos, fwd, rev) = next;
+            }
+        }
+        Some((pos, fwd, rev))
+    }
+
+    #[inline]
+    fn drive(mut self, mut f: impl FnMut(usize, u64)) {
+        let fresh = self.state == CanonicalState::Fresh;
+        if self.next().is_none() {
+            return;
+        }
+        let seq = self.seq;
+        let k = self.k as usize;
+        let last = seq.len() - k;
+        let (mut pos, mut fwd, mut rev) = (self.pos, self.fwd, self.rev);
+
+        // Only restart at independently initialized windows. A partially
+        // consumed iterator must retain its exact forward/reverse state.
+        if fresh && last - pos >= MIN_SIMD_STEPS {
+            let Some(start) = self.drive_long(&mut f) else {
+                return;
+            };
+            (pos, fwd, rev) = start;
+        }
+        self.drive_scalar(pos, fwd, rev, f);
+    }
+
+    #[inline(never)]
+    fn drive_scalar(
+        &self,
+        mut pos: usize,
+        mut fwd: u64,
+        mut rev: u64,
+        mut f: impl FnMut(usize, u64),
+    ) {
+        let seq = self.seq;
+        let k = self.k as usize;
+        let last = seq.len() - k;
+        let consts = &self.consts;
+
+        loop {
+            f(pos, canonical(fwd, rev));
+            if pos >= last {
+                return;
+            }
+            let incoming = seq[pos + k];
+            if SEED_TAB[incoming as usize] == SEED_N {
+                // N-skip: jump past the ambiguous base and re-init, exactly as
+                // `roll` does; the loop top then emits the next run's first k-mer.
+                match resume_after(seq, self.k, pos + k) {
+                    Some(next) => (pos, fwd, rev) = next,
+                    None => return,
+                }
+                continue;
+            }
+            (fwd, rev) = consts.roll(fwd, rev, seq[pos], incoming);
+            pos += 1;
+        }
+    }
+}
+
 impl Iterator for NtHashCanonicalIter<'_> {
     type Item = (usize, u64);
 
@@ -725,6 +805,14 @@ impl Iterator for NtHashCanonicalIter<'_> {
                 None
             }
         }
+    }
+
+    #[inline]
+    fn fold<B, F: FnMut(B, Self::Item) -> B>(self, init: B, mut f: F) -> B {
+        // Move the accumulator through the callback without requiring Clone.
+        let mut acc = Some(init);
+        self.drive(|pos, hash| acc = Some(f(acc.take().unwrap(), (pos, hash))));
+        acc.unwrap()
     }
 
     #[inline]

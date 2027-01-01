@@ -71,6 +71,12 @@ NtHashBuilder::new(seq).k(4).num_hashes(2).finish()?
 # Ok(()) }
 ```
 
+On fresh iterators, `for_each_canonical`, `for_each_hash`, and
+`canonical().fold(...)` can use AVX-512F, AVX2, or AArch64 NEON for long
+runs of A/C/G/T/U. The bulk scan switches to scalar rolling for short
+runs and resumes partially consumed iterators from their current state.
+Individual `next()` and `roll()` calls stay scalar.
+
 ### Low‑Level API
 
 If you prefer to manage the rolling yourself:
@@ -88,7 +94,35 @@ while h.roll() {
 # Ok(()) }
 ```
 
+### Streaming pre-cleaned reads
+
+`BlindNtHash::roll_many` emits one result for each new byte, excluding the
+initial window. You can alternate it with `roll`, `roll_back`, and `peek`.
+Long clean chunks can use AVX-512F, AVX2, or little-endian AArch64 NEON.
+For a complete slice, `for_each_canonical`, `for_each_hash` and
+`canonical().fold(...)` use the same SIMD kernels. A chunk containing an
+ambiguous byte stays on the scalar path and emits every window.
+
+```rust
+use nthash_rs::BlindNtHash;
+
+# fn main() -> nthash_rs::Result<()> {
+let seq = b"ACGTCAGTACGTACGT";
+let mut h = BlindNtHash::new(seq, 4, 1, 0)?;
+println!("0: {:#x}", h.hashes()[0]);
+for chunk in seq[4..].chunks(4096) {
+    h.roll_many(chunk, |pos, hashes| println!("{pos}: {:#x}", hashes[0]));
+}
+# Ok(()) }
+```
+
 ### Spaced seeds
+
+Use `SeedNtHashIter::for_each_hash` to scan without per-window allocations.
+It can process 64-window blocks with AVX-512F, AVX2 or little-endian
+AArch64 NEON for up to 32 masks and k up to 512. It selects scalar rolling
+when there are few run boundaries relative to the number of care sites.
+A single all-ones mask can reuse the contiguous scan on long sequences.
 
 ```rust
 use nthash_rs::{SeedNtHash, SeedNtHashBuilder, SpacedSeeds};
@@ -116,6 +150,11 @@ for read in [&b"ACGTACGTAC"[..], &b"TTGACCATGA"[..]] {
 
 ### Minimizers
 
+Minimizers use one buffer of `w` entries and retain the leftmost minimum on
+ties. A gap resets the window. Use `for_each` or `fold` to take advantage of
+bulk canonical hashing on long runs. With `w = 1` the scan emits every valid
+k-mer without allocating a window buffer.
+
 ```rust
 use nthash_rs::MinimizerBuilder;
 
@@ -139,6 +178,14 @@ ReadHasher::new(4)?.hash_reads(&reads, |read_idx, pos, hash| {
 })?;
 # Ok(()) }
 ```
+
+`hash_reads` automatically selects AVX-512F (8 reads), AVX2 (4 reads), or
+NEON on little-endian AArch64 (2 reads). The AVX-512F kernel uses VBMI for
+the split rotations when the CPU supports it. For best throughput, batch reads
+of the same length. Each full group uses SIMD when `32 <= read_len - k <= 512`.
+For longer reads, the hasher can split even a single read into consecutive
+ranges of k-mer starts and hash them in parallel. Short remainders and
+unsupported CPUs use the scalar path. Callback order is identical across paths.
 
 ## License
 

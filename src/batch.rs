@@ -7,8 +7,11 @@
 //! sequencing, where inputs are millions of short reads. Reads may differ in
 //! length, but each must be at least `k` long.
 //!
-//! Each read is rolled independently, with the same forward roll
-//! [`NtHash`](crate::kmer) uses.
+//! Equal-length reads with 32 to 512 rolling steps can run in parallel:
+//! eight with AVX-512F, four with AVX2, or two with AArch64 NEON.
+//! Long reads can also fill the lanes with consecutive ranges of k-mer
+//! starts. A bounded stack buffer preserves callback order, and short
+//! remainders use the scalar roll.
 //!
 //! Like [`BlindNtHash`](crate::blind), this fast path assumes **N-free A/C/G/T**
 //! input: it does not skip ambiguous bases. Use [`NtHash`](crate::kmer) when the
@@ -32,6 +35,11 @@ use crate::{
     NtHashError, Result,
 };
 
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+mod aarch64;
+#[cfg(target_arch = "x86_64")]
+mod x86_64;
+
 /// Batch hasher for many N-free reads.
 ///
 /// Construct once for a given `k`, then call [`hash_reads`](Self::hash_reads)
@@ -42,6 +50,9 @@ pub struct ReadHasher {
     consts: RollConsts,
 }
 
+// Bound the temporary output buffer to 32 KiB plus the initial row.
+const MAX_STEPS: usize = 512;
+
 impl ReadHasher {
     /// Create a batch hasher for k-mer length `k` (`> 0`).
     pub fn new(k: u16) -> Result<Self> {
@@ -51,6 +62,30 @@ impl ReadHasher {
         Ok(Self {
             k,
             consts: RollConsts::new(k),
+        })
+    }
+
+    pub(crate) fn supports_long_run(k: u16) -> bool {
+        #[cfg(target_arch = "x86_64")]
+        let supported = {
+            let avx2 = is_x86_feature_detected!("avx2");
+            avx2 || is_x86_feature_detected!("avx512f")
+        };
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        let supported = std::arch::is_aarch64_feature_detected!("neon");
+        #[cfg(not(any(
+            target_arch = "x86_64",
+            all(target_arch = "aarch64", target_endian = "little")
+        )))]
+        let supported = false;
+        supported && k as usize <= MAX_STEPS + 1
+    }
+
+    /// Reuse the rolling tables already built by the contiguous hasher.
+    pub(crate) fn for_long_run(k: u16, consts: &RollConsts) -> Option<Self> {
+        Self::supports_long_run(k).then(|| Self {
+            k,
+            consts: consts.clone(),
         })
     }
 
@@ -80,10 +115,102 @@ impl ReadHasher {
                 k: self.k,
             });
         }
+        // Even one long read can fill a vector with adjacent ranges of starts.
+        #[cfg(any(
+            target_arch = "x86_64",
+            all(target_arch = "aarch64", target_endian = "little")
+        ))]
+        let long = || k <= MAX_STEPS + 1 && reads.iter().any(|r| r.as_ref().len() - k > MAX_STEPS);
+        #[cfg(target_arch = "x86_64")]
+        {
+            if (reads.len() >= 8 || long()) && is_x86_feature_detected!("avx512f") {
+                let kernel = Self::eight_kernel(is_x86_feature_detected!("avx512vbmi"));
+                self.groups(reads, f, |batch, hashes| {
+                    // SAFETY: both kernels require AVX-512F. The VBMI
+                    // variant is selected only when that feature is present.
+                    unsafe { kernel(self, batch, hashes) }
+                });
+                return Ok(());
+            }
+            if (reads.len() >= 4 || long()) && is_x86_feature_detected!("avx2") {
+                self.groups(reads, f, |batch, hashes| {
+                    // SAFETY: AVX2 is detected above.
+                    unsafe { self.hash_four(batch, hashes) }
+                });
+                return Ok(());
+            }
+        }
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        if (reads.len() >= 2 || long()) && std::arch::is_aarch64_feature_detected!("neon") {
+            self.groups(reads, f, |batch, hashes| {
+                // SAFETY: NEON is detected above.
+                unsafe { self.hash_two(batch, hashes) }
+            });
+            return Ok(());
+        }
         for (read_idx, read) in reads.iter().enumerate() {
             self.hash_one(read_idx, read.as_ref(), &mut f);
         }
         Ok(())
+    }
+
+    #[cfg(any(
+        target_arch = "x86_64",
+        all(target_arch = "aarch64", target_endian = "little")
+    ))]
+    fn groups<const N: usize, R: AsRef<[u8]>>(
+        &self,
+        reads: &[R],
+        mut emit: impl FnMut(usize, usize, u64),
+        kernel: impl Fn([&[u8]; N], &mut [[u64; N]; MAX_STEPS + 1]),
+    ) {
+        let mut hashes = [[0u64; N]; MAX_STEPS + 1];
+        for (group_idx, group) in reads.chunks(N).enumerate() {
+            let start = group_idx * N;
+            if let Some(full) = group.first_chunk::<N>() {
+                let batch = full.each_ref().map(AsRef::as_ref);
+                let len = batch[0].len();
+                let steps = len - self.k as usize;
+                if (32..=MAX_STEPS).contains(&steps) && batch.map(<[u8]>::len) == [len; N] {
+                    kernel(batch, &mut hashes);
+                    // Rows are positions, columns are reads. Emit in column order.
+                    for i in 0..N {
+                        for (pos, row) in hashes[..=steps].iter().enumerate() {
+                            emit(start + i, pos, row[i]);
+                        }
+                    }
+                    continue;
+                }
+            }
+            for (i, read) in group.iter().enumerate() {
+                let read = read.as_ref();
+                let k = self.k as usize;
+                let windows = read.len() - k + 1;
+                let mut base = 0;
+                // Partition output starts, not input bytes. Adjacent slices
+                // overlap by k-1 bases, so every window is emitted exactly once.
+                // Require enough work per lane to amortize reinitialization.
+                while k <= MAX_STEPS + 1 && windows - base >= N * k.max(64) {
+                    let width = ((windows - base) / N).min(MAX_STEPS + 1);
+                    let batch = std::array::from_fn(|lane| {
+                        let offset = base + lane * width;
+                        &read[offset..offset + width + k - 1]
+                    });
+                    kernel(batch, &mut hashes);
+                    for lane in 0..N {
+                        for (pos, row) in hashes[..width].iter().enumerate() {
+                            emit(start + i, base + lane * width + pos, row[lane]);
+                        }
+                    }
+                    base += N * width;
+                }
+                if base < windows {
+                    self.hash_one(start + i, &read[base..], &mut |ri, p, h| {
+                        emit(ri, base + p, h)
+                    });
+                }
+            }
+        }
     }
 
     /// Roll one read (of length `>= k`), emitting every k-mer's canonical hash.
@@ -133,6 +260,67 @@ mod tests {
             })
             .unwrap();
         m
+    }
+
+    #[test]
+    fn parallel_groups_match_scalar_in_order() {
+        let mut x = 123u32;
+        for k in [1, 31, 65] {
+            let hasher = ReadHasher::new(k).unwrap();
+            for steps in (31..=39).chain([119, 512, 513, 519]) {
+                let reads: Vec<Vec<u8>> = (0..27)
+                    .map(|i| {
+                        (0..k as usize + steps + usize::from(i == 9))
+                            .map(|_| {
+                                x = x.wrapping_mul(1664525).wrapping_add(1013904223);
+                                b"ACGTacgt"[(x >> 29) as usize]
+                            })
+                            .collect()
+                    })
+                    .collect();
+                // Seven reads exercise AVX2 even on AVX-512 machines.
+                for reads in [&reads[..7], &reads[..]] {
+                    let mut expected = Vec::new();
+                    for (i, read) in reads.iter().enumerate() {
+                        hasher.hash_one(i, read, &mut |r, p, h| expected.push((r, p, h)));
+                    }
+                    let mut expected = expected.into_iter();
+                    hasher
+                        .hash_reads(reads, |r, p, h| {
+                            assert_eq!(expected.next(), Some((r, p, h)));
+                        })
+                        .unwrap();
+                    assert_eq!(expected.next(), None);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn long_read_tiles_match_scalar_at_boundaries() {
+        let mut x = 123u32;
+        let read: Vec<_> = (0..12000)
+            .map(|_| {
+                x = x.wrapping_mul(1664525).wrapping_add(1013904223);
+                b"ACGTacgt"[(x >> 29) as usize]
+            })
+            .collect();
+        for k in [1, 31, 97, 514] {
+            let hasher = ReadHasher::new(k).unwrap();
+            for windows in [513, 514, 1026, 2052, 4103, 4104, 4105, 10007] {
+                let seq = &read[..windows + k as usize - 1];
+                let mut expected = Vec::new();
+                hasher.hash_one(0, seq, &mut |_, p, h| expected.push((p, h)));
+                let mut expected = expected.into_iter();
+                hasher
+                    .hash_reads(&[seq], |ri, p, h| {
+                        assert_eq!(ri, 0);
+                        assert_eq!(expected.next(), Some((p, h)));
+                    })
+                    .unwrap();
+                assert_eq!(expected.next(), None);
+            }
+        }
     }
 
     #[test]
@@ -189,6 +377,17 @@ mod tests {
         );
         // Without the short reads the batch is accepted and fully emitted.
         assert_eq!(outcome(5, &reads[..2]), (Ok(()), 4));
+    }
+
+    #[test]
+    fn short_read_after_full_group_rejects_entire_batch() {
+        let read = [b'A'; 150];
+        let mut reads = [read.as_slice(); 17];
+        reads[9] = &read[..100];
+        assert_eq!(outcome(31, &reads[..5]), (Ok(()), 5 * 120));
+        assert_eq!(outcome(31, &reads), (Ok(()), 16 * 120 + 70));
+        reads[16] = b"A";
+        assert_eq!(outcome(31, &reads).1, 0);
     }
 
     #[test]

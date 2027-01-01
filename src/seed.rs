@@ -20,10 +20,16 @@
 //! A Rust‑idiomatic **builder + iterator** (`SeedNtHashBuilder` / `SeedNtHashIter`)
 //! provides ergonomic traversal over valid k‑mers.
 
+#[cfg(any(
+    target_arch = "x86_64",
+    all(target_arch = "aarch64", target_endian = "little")
+))]
+mod simd;
+
 use crate::{
-    constants::{ASCII_SIZE, CP_OFF, SEED_N, SEED_TAB},
+    constants::{ASCII_SIZE, CP_OFF, SEED_A, SEED_C, SEED_G, SEED_T, SEED_TAB},
     tables::{srol, srol_table, sror, SROL_PERIOD},
-    util::extend_hashes,
+    util::{canonical, extend_hashes},
     NtHashError, Result,
 };
 
@@ -49,89 +55,108 @@ fn parse_seed_string(mask: &str, k: u16) -> Result<Vec<usize>> {
         .collect())
 }
 
-/// A base-indexed `[fwd, rev]` contribution table for one care position, used at
-/// a run boundary during rolling. Indexed by the raw base byte.
-struct BoundaryTab {
-    off: usize,
-    tab: Vec<[u64; 2]>,
+// Each strand has four distinct seeds plus zero. Decode them independently:
+// even an invalid byte may have a nonzero masked reverse contribution.
+#[derive(Clone, Copy, PartialEq)]
+#[repr(u8)]
+enum Code {
+    A,
+    C,
+    G,
+    T,
+    Invalid,
 }
 
-/// A single spaced seed: the care positions plus everything needed to both
-/// recompute a window from scratch and *roll* between windows.
-///
-/// - `rot` — flattened `care.len() × ASCII_SIZE` table `[fwd, rev]` for recomputing a
-///   window from scratch (the O(#care) path, used at init and for seeds where
-///   rolling doesn't pay).
-/// - `left` / `right` — the **run boundaries** of the care pattern: the only
-///   positions whose care-membership changes when the window slides by one.
-///   Rolling is `srol(fwd)` / `sror(rev)` plus a correction at each boundary, so
-///   the per-window cost is O(#runs) instead of O(#care).
-struct SeedTab {
-    /// Care positions, strictly increasing.
-    care: Vec<usize>,
-    rot: Vec<[u64; 2]>,
-    left: Vec<BoundaryTab>,
-    right: Vec<BoundaryTab>,
-    /// Whether rolling (O(#boundaries)) is cheaper than recompute (O(#care)) for
-    /// this seed. Scattered seeds (many short runs) can have more boundaries than
-    /// care positions, where recompute wins — so we pick per seed and never
-    /// regress relative to plain recompute.
-    rollable: bool,
-}
-
-/// Build the byte-indexed `[srol_table(base, d_fwd), srol_table(base & CP, d_rev)]`
-/// contribution table for one boundary position.
-fn boundary_tab(off: usize, d_fwd: u32, d_rev: u32) -> BoundaryTab {
-    BoundaryTab {
-        off,
-        tab: contribution_tab(d_fwd, d_rev).collect(),
+const fn code(byte: usize) -> Code {
+    match SEED_TAB[byte] {
+        SEED_A => Code::A,
+        SEED_C => Code::C,
+        SEED_G => Code::G,
+        SEED_T => Code::T,
+        _ => Code::Invalid,
     }
 }
 
-/// The `[forward, reverse]` contribution of every byte value at one care
-/// position, given the split-rotate distances of that position on each strand.
-fn contribution_tab(d_fwd: u32, d_rev: u32) -> impl Iterator<Item = [u64; 2]> {
-    (0..ASCII_SIZE).map(move |c| {
-        let c = c as u8;
-        [srol_table(c, d_fwd), srol_table(c & CP_OFF, d_rev)]
-    })
+const CODES: [(Code, Code); ASCII_SIZE] = {
+    let mut codes = [(Code::Invalid, Code::Invalid); ASCII_SIZE];
+    let mut i = 0;
+    while i < ASCII_SIZE {
+        codes[i] = (code(i), code(i & CP_OFF as usize));
+        i += 1;
+    }
+    codes
+};
+
+/// One care site or run boundary. The offset and both lookup tables are
+/// stored together, with no separate allocation per boundary.
+struct Site {
+    off: usize,
+    fwd: [u64; 5],
+    rev: [u64; 5],
+}
+
+impl Site {
+    fn new(off: usize, d_fwd: u32, d_rev: u32) -> Self {
+        let rotated = |d| [b'A', b'C', b'G', b'T', b'N'].map(|b| srol_table(b, d));
+        Self {
+            off,
+            fwd: rotated(d_fwd),
+            rev: rotated(d_rev),
+        }
+    }
+
+    #[inline]
+    fn contribution(&self, byte: u8) -> (u64, u64, usize) {
+        let (f, r) = CODES[byte as usize];
+        (
+            self.fwd[f as usize],
+            self.rev[r as usize],
+            usize::from(f == Code::Invalid),
+        )
+    }
+}
+
+/// Recompute from all care sites at initialization or for scattered seeds.
+/// Rolling uses only the two boundaries of each contiguous run.
+struct SeedTab {
+    care: Vec<Site>,
+    left: Vec<Site>,
+    right: Vec<Site>,
+    rollable: bool,
 }
 
 /// Precompute the recompute and roll tables for one seed's care positions,
 /// which must be strictly increasing and `< k`.
 fn build_seed_tab(care: Vec<usize>, k: usize) -> SeedTab {
-    let rot: Vec<[u64; 2]> = care
-        .iter()
-        .flat_map(|&p| contribution_tab((k - 1 - p) as u32, p as u32))
-        .collect();
-
     // Run boundaries: a forward slide turns `srol(fwd)`/`sror(rev)` of the old
     // hash into the new hash, except at care positions whose neighbour on one
     // side is *not* a care position — there the contribution must be corrected.
     // `srol_table` is periodic in its rotation argument, so the rotation of
     // `p - 1` at `p == 0` (i.e. −1) is taken modulo that period.
-    let mut in_care = vec![false; k];
-    for &p in &care {
-        in_care[p] = true;
-    }
+    // Each contiguous run needs two corrections. Decide before allocating
+    // the boundary tables, since recomputed seeds never read them.
+    let runs = || care.chunk_by(|a, b| *a + 1 == *b);
+    let count = runs().count();
+    let rollable = 2 * count < care.len();
     let mut left = Vec::new();
     let mut right = Vec::new();
-    for &p in &care {
-        if p == 0 || !in_care[p - 1] {
-            // Base leaving the care coverage on a forward slide.
-            let d_rev = (p as i64 - 1).rem_euclid(SROL_PERIOD as i64) as u32;
-            left.push(boundary_tab(p, (k - p) as u32, d_rev));
-        }
-        if p + 1 == k || !in_care[p + 1] {
-            // Base entering the care coverage on a forward slide.
-            right.push(boundary_tab(p, (k - 1 - p) as u32, p as u32));
+    if rollable {
+        left.reserve_exact(count);
+        right.reserve_exact(count);
+        for run in runs() {
+            let start = run[0];
+            let end = run[run.len() - 1];
+            let d_rev = (start as i64 - 1).rem_euclid(SROL_PERIOD as i64) as u32;
+            left.push(Site::new(start, (k - start) as u32, d_rev));
+            right.push(Site::new(end, (k - 1 - end) as u32, end as u32));
         }
     }
 
-    let rollable = left.len() + right.len() < care.len();
     SeedTab {
-        care,
-        rot,
+        care: care
+            .into_iter()
+            .map(|p| Site::new(p, (k - 1 - p) as u32, p as u32))
+            .collect(),
         left,
         right,
         rollable,
@@ -146,14 +171,11 @@ impl SeedTab {
         let mut fwd = 0u64;
         let mut rev = 0u64;
         let mut n_invalid = 0usize;
-        for (i, &p) in self.care.iter().enumerate() {
-            let c = seq[pos + p] as usize;
-            let e = self.rot[i * ASCII_SIZE + c];
-            fwd ^= e[0];
-            rev ^= e[1];
-            if SEED_TAB[c] == SEED_N {
-                n_invalid += 1;
-            }
+        for site in &self.care {
+            let (f, r, invalid) = site.contribution(seq[pos + site.off]);
+            fwd ^= f;
+            rev ^= r;
+            n_invalid += invalid;
         }
         SeedState {
             fwd,
@@ -171,24 +193,18 @@ impl SeedTab {
         let mut rev = sror(s.rev);
         let mut n_invalid = s.n_invalid;
         // Bases leaving the care coverage.
-        for lb in &self.left {
-            let c = seq[pos + lb.off] as usize;
-            let e = lb.tab[c];
-            fwd ^= e[0];
-            rev ^= e[1];
-            if SEED_TAB[c] == SEED_N {
-                n_invalid -= 1;
-            }
+        for site in &self.left {
+            let (f, r, invalid) = site.contribution(seq[pos + site.off]);
+            fwd ^= f;
+            rev ^= r;
+            n_invalid -= invalid;
         }
         // Bases entering the care coverage.
-        for rb in &self.right {
-            let c = seq[pos + 1 + rb.off] as usize;
-            let e = rb.tab[c];
-            fwd ^= e[0];
-            rev ^= e[1];
-            if SEED_TAB[c] == SEED_N {
-                n_invalid += 1;
-            }
+        for site in &self.right {
+            let (f, r, invalid) = site.contribution(seq[pos + 1 + site.off]);
+            fwd ^= f;
+            rev ^= r;
+            n_invalid += invalid;
         }
         SeedState {
             fwd,
@@ -200,9 +216,9 @@ impl SeedTab {
 
 /// A precompiled set of spaced seeds for a fixed `k`.
 ///
-/// Building the per-seed lookup tables is by far the most expensive part of
-/// setting up a [`SeedNtHash`], and depends only on the masks — not on the
-/// sequence. Compile the seeds once and hand a reference to each hasher with
+/// Each care site and rolling boundary stores five `u64` contributions per
+/// strand (80 bytes total), plus its position. All seeds share a byte decoder.
+/// Compile the seeds once and hand a reference to each hasher with
 /// [`SeedNtHash::with_seeds`] (or [`SeedNtHashBuilder::seeds`]) to hash many
 /// sequences without rebuilding them.
 ///
@@ -496,8 +512,7 @@ impl<'a> SeedNtHash<'a> {
             // Otherwise fall through and roll forward to the first valid window.
         }
         while self.pos < last {
-            self.roll_step();
-            if self.all_valid() {
+            if self.roll_step() {
                 self.emit();
                 return true;
             }
@@ -512,7 +527,9 @@ impl<'a> SeedNtHash<'a> {
     }
 
     /// Advance every seed by one position, rolling or recomputing per seed.
-    fn roll_step(&mut self) {
+    /// Return whether all updated states are valid.
+    fn roll_step(&mut self) -> bool {
+        let mut valid = true;
         let pos = self.pos;
         let tabs = self.seeds.tabs();
         for (s, tab) in self.state.iter_mut().zip(tabs) {
@@ -521,12 +538,21 @@ impl<'a> SeedNtHash<'a> {
             } else {
                 tab.recompute(self.seq, pos + 1)
             };
+            // Even after an invalid seed, every other state must advance.
+            valid &= s.n_invalid == 0;
         }
         self.pos = pos + 1;
+        valid
     }
 
     /// Materialize the hash outputs for the current (valid) window.
     fn emit(&mut self) {
+        if self.num_hashes == 1 {
+            for (s, out) in self.state.iter().zip(&mut self.hashes) {
+                *out = canonical(s.fwd, s.rev);
+            }
+            return;
+        }
         for (s, out) in self
             .state
             .iter()
@@ -653,10 +679,18 @@ impl<'a> SeedNtHashIter<'a> {
     /// allocation each); this method lends the internal buffer to `f` instead,
     /// so the traversal allocates nothing. Windows with an ambiguous base at a
     /// care position are skipped, mirroring the [`Iterator`].
+    ///
+    /// On supported CPUs, SIMD processes independent windows in blocks of
+    /// 64. The scalar roll handles tails and masks with few run boundaries.
     #[inline]
     pub fn for_each_hash<F: FnMut(usize, &[u64])>(mut self, mut f: F) {
-        // An exhausted hasher keeps reporting `false`, so no `done` check is
-        // needed here.
+        #[cfg(any(
+            target_arch = "x86_64",
+            all(target_arch = "aarch64", target_endian = "little")
+        ))]
+        if self.hasher.bulk(&mut f) {
+            return;
+        }
         while self.hasher.roll() {
             f(self.hasher.pos(), self.hasher.hashes());
         }
@@ -684,6 +718,33 @@ impl<'a> Iterator for SeedNtHashIter<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn byte_codes_select_the_original_seed() {
+        let seeds = [SEED_A, SEED_C, SEED_G, SEED_T, crate::constants::SEED_N];
+        for (byte, seed) in SEED_TAB.into_iter().enumerate() {
+            assert_eq!(seeds[code(byte) as usize], seed, "byte={byte}");
+        }
+    }
+
+    #[test]
+    fn compact_sites_match_byte_tables_over_one_period() {
+        for d in 0..SROL_PERIOD {
+            let rev = SROL_PERIOD - 1 - d;
+            let site = Site::new(0, d, rev);
+            for byte in u8::MIN..=u8::MAX {
+                assert_eq!(
+                    site.contribution(byte),
+                    (
+                        srol_table(byte, d),
+                        srol_table(byte & CP_OFF, rev),
+                        usize::from(SEED_TAB[byte as usize] == crate::constants::SEED_N),
+                    ),
+                    "byte={byte}, rotation={d}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn basic_spaced_seed() {

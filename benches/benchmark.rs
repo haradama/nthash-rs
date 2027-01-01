@@ -222,12 +222,199 @@ fn bench_fxhash(c: &mut Criterion) {
     group.finish();
 }
 
+// Include construction costs that are amortized away on long sequences.
+fn bench_blind_short_read(c: &mut Criterion) {
+    let seq = generate_dna(150);
+    c.bench_function("BlindNtHash/150", |b| {
+        b.iter(|| {
+            BlindNtHashBuilder::new(black_box(seq.as_bytes()))
+                .k(black_box(31))
+                .num_hashes(1)
+                .finish()
+                .unwrap()
+                .for_each_canonical(|_, hash| {
+                    black_box(hash);
+                });
+        })
+    });
+}
+
+fn bench_seed_masks(c: &mut Criterion) {
+    let seq = generate_dna(100_000);
+    let sparse = "10".repeat(15) + "1";
+    let dense = "111110".repeat(5) + "1";
+    c.bench_function("SeedNtHash/sparse_setup", |b| {
+        b.iter(|| nthash_rs::SpacedSeeds::from_masks(black_box(&[&sparse]), 31).unwrap())
+    });
+    let sparse_seeds = nthash_rs::SpacedSeeds::from_masks(&[&sparse], 31).unwrap();
+    c.bench_function("SeedNtHash/sparse_scan", |b| {
+        b.iter(|| {
+            SeedNtHashBuilder::new(seq.as_bytes())
+                .seeds(&sparse_seeds)
+                .num_hashes(1)
+                .finish()
+                .unwrap()
+                .for_each_hash(|_, hashes| {
+                    black_box(hashes);
+                });
+        })
+    });
+    let seeds = nthash_rs::SpacedSeeds::from_masks(&[sparse, dense], 31).unwrap();
+    c.bench_function("SeedNtHash/mixed_scan", |b| {
+        b.iter(|| {
+            SeedNtHashBuilder::new(seq.as_bytes())
+                .seeds(&seeds)
+                .num_hashes(1)
+                .finish()
+                .unwrap()
+                .for_each_hash(|_, hashes| {
+                    black_box(hashes);
+                });
+        })
+    });
+}
+
+// Exercise both the long-run SIMD path and the fallback for frequent gaps.
+fn bench_contiguous_runs(c: &mut Criterion) {
+    let mut group = c.benchmark_group("NtHash_runs");
+    let mut x = 123u32;
+    let clean: Vec<u8> = (0..1_000_000)
+        .map(|_| {
+            x = x.wrapping_mul(1664525).wrapping_add(1013904223);
+            b"ACGT"[(x >> 30) as usize]
+        })
+        .collect();
+    group.throughput(Throughput::Bytes(clean.len() as u64));
+    for (name, gap) in [("clean", 0), ("N_every_10000", 10000), ("N_every_100", 100)] {
+        let mut seq = clean.clone();
+        if gap != 0 {
+            for b in seq.iter_mut().step_by(gap) {
+                *b = b'N';
+            }
+        }
+        group.bench_function(name, |b| {
+            b.iter(|| {
+                NtHashBuilder::new(black_box(&seq))
+                    .k(31)
+                    .finish()
+                    .unwrap()
+                    .for_each_canonical(|_, hash| {
+                        black_box(hash);
+                    });
+            });
+        });
+    }
+    group.finish();
+}
+
+fn bench_batch(c: &mut Criterion) {
+    let mut group = c.benchmark_group("ReadHasher");
+    let hasher = nthash_rs::ReadHasher::new(31).unwrap();
+    let mut x = 123u32;
+    for len in [75, 150, 300, 543, 544, 1000, 10000] {
+        let batch_size = if len > 512 { 64 } else { 512 };
+        let reads: Vec<Vec<u8>> = (0..batch_size)
+            .map(|_| {
+                (0..len)
+                    .map(|_| {
+                        x = x.wrapping_mul(1664525).wrapping_add(1013904223);
+                        b"ACGT"[(x >> 30) as usize]
+                    })
+                    .collect()
+            })
+            .collect();
+        group.throughput(Throughput::Bytes((reads.len() * len) as u64));
+        group.bench_function(len.to_string(), |b| {
+            b.iter(|| {
+                hasher
+                    .hash_reads(black_box(&reads), |_, _, hash| {
+                        black_box(hash);
+                    })
+                    .unwrap()
+            })
+        });
+    }
+    group.finish();
+}
+
+fn bench_minimizers(c: &mut Criterion) {
+    let mut group = c.benchmark_group("Minimizers");
+    let mut x = 123u32;
+    let seq: Vec<_> = (0..500_000)
+        .map(|_| {
+            x = x.wrapping_mul(1664525).wrapping_add(1013904223);
+            b"ACGT"[(x >> 30) as usize]
+        })
+        .collect();
+    group.throughput(Throughput::Bytes(seq.len() as u64));
+    for w in [1, 5, 10, 31, 100] {
+        let scan = || {
+            nthash_rs::MinimizerBuilder::new(black_box(&seq))
+                .k(31)
+                .w(w)
+                .finish()
+                .unwrap()
+        };
+        group.bench_function(BenchmarkId::new("iterator", w), |b| {
+            b.iter(|| {
+                for m in scan() {
+                    black_box(m);
+                }
+            })
+        });
+        group.bench_function(BenchmarkId::new("for_each", w), |b| {
+            b.iter(|| {
+                scan().for_each(|m| {
+                    black_box(m);
+                });
+            })
+        });
+    }
+    group.finish();
+}
+
+fn bench_blind_stream(c: &mut Criterion) {
+    let seq = generate_dna(1_000_000);
+    let mut group = c.benchmark_group("BlindNtHash_stream");
+    let input = &seq.as_bytes()[31..];
+    group.throughput(Throughput::Bytes(input.len() as u64));
+    let new = || nthash_rs::BlindNtHash::new(seq.as_bytes(), 31, 1, 0).unwrap();
+    group.bench_function("roll", |b| {
+        b.iter(|| {
+            let mut h = new();
+            for &byte in black_box(input) {
+                h.roll(byte);
+                black_box(h.hashes());
+            }
+        })
+    });
+    for size in [4096, 65536] {
+        group.bench_function(BenchmarkId::new("roll_many", size), |b| {
+            b.iter(|| {
+                let mut h = new();
+                for chunk in black_box(input).chunks(size) {
+                    h.roll_many(chunk, |_, hashes| {
+                        black_box(hashes);
+                    });
+                }
+            })
+        });
+    }
+    group.finish();
+}
+
 criterion_group!(
     benches,
     bench_nthash,
     bench_nthash_luizirber,
     bench_blindnthash,
+    bench_blind_short_read,
+    bench_blind_stream,
     bench_seednthash,
+    bench_seed_masks,
+    bench_batch,
+    bench_minimizers,
+    bench_contiguous_runs,
     bench_xxh3,
     bench_fnv,
     bench_fxhash,

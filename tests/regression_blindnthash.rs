@@ -64,3 +64,96 @@ fn regression_simple_nthash() {
         );
     }
 }
+
+fn sequence() -> Vec<u8> {
+    let mut x = 123u32;
+    (0..12000)
+        .map(|_| {
+            x = x.wrapping_mul(1664525).wrapping_add(1013904223);
+            b"ACGTUacgtu"[(x >> 16) as usize % 10]
+        })
+        .collect()
+}
+
+#[test]
+fn blind_bulk_matches_individual_windows() {
+    let mut seq = sequence();
+    for clean in [true, false] {
+        if !clean {
+            seq[5] = b'N';
+            seq[114] = 3;
+            seq[4095] = 255;
+        }
+        for (k, n) in [(1, 0), (2, 1), (3, 4), (31, 3), (65, 1), (513, 2), (514, 3)] {
+            for end in [1026 + k as usize, 1027 + k as usize, seq.len()] {
+                let iter = || {
+                    BlindNtHashBuilder::new(&seq[..end])
+                        .pos(3)
+                        .k(k)
+                        .num_hashes(n)
+                        .finish()
+                        .unwrap()
+                };
+                for taken in [0, 13] {
+                    let mut expected = iter().skip(taken);
+                    let mut bulk = iter();
+                    bulk.by_ref().take(taken).for_each(drop);
+                    bulk.for_each_hash(|p, h| {
+                        let (pos, hashes) = expected.next().unwrap();
+                        assert_eq!((p, h), (pos, hashes.as_slice()));
+                    });
+                    assert!(expected.next().is_none());
+
+                    let mut expected = iter().canonical().skip(taken);
+                    let mut bulk = iter().canonical();
+                    bulk.by_ref().take(taken).for_each(drop);
+                    bulk.for_each(|v| assert_eq!(expected.next(), Some(v)));
+                    assert!(expected.next().is_none());
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn blind_chunks_preserve_stream_state() {
+    use nthash_rs::BlindNtHash;
+    let mut seq = sequence();
+    seq[6600] = b'N';
+    for (k, n) in [(1, 0), (3, 1), (31, 4), (65, 1), (513, 2), (514, 3)] {
+        for initial in [b'A', b'N'] {
+            let new = || BlindNtHash::new(&vec![initial; k as usize], k, n, 0).unwrap();
+            let mut scalar = new();
+            let mut bulk = new();
+            scalar.roll_back(b'C');
+            bulk.roll_back(b'C');
+            for chunk in [
+                &seq[..0],
+                &seq[..5],
+                &seq[5..6000],
+                &seq[6000..8000],
+                &seq[8000..],
+            ] {
+                let mut bytes = chunk.iter();
+                bulk.roll_many(chunk, |pos, hashes| {
+                    scalar.roll(*bytes.next().unwrap());
+                    assert_eq!((pos, hashes), (scalar.pos(), scalar.hashes()));
+                });
+                assert!(bytes.next().is_none());
+                assert_eq!(bulk.pos(), scalar.pos());
+                assert_eq!(bulk.hashes(), scalar.hashes());
+                assert_eq!(bulk.forward_hash(), scalar.forward_hash());
+                assert_eq!(bulk.reverse_hash(), scalar.reverse_hash());
+                bulk.peek(b'G');
+                scalar.peek(b'G');
+                assert_eq!(bulk.hashes(), scalar.hashes());
+                bulk.peek_back(b'T');
+                scalar.peek_back(b'T');
+                assert_eq!(bulk.hashes(), scalar.hashes());
+                bulk.roll_back(b'A');
+                scalar.roll_back(b'A');
+                assert_eq!(bulk.hashes(), scalar.hashes());
+            }
+        }
+    }
+}

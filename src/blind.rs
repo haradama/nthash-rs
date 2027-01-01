@@ -20,10 +20,10 @@ use std::collections::VecDeque;
 
 use crate::{
     constants::{ASCII_SIZE, CP_OFF, SEED_TAB},
-    kmer::{base_forward_hash, base_reverse_hash},
+    kmer::{base_forward_hash, base_reverse_hash, base_run_len, MIN_SIMD_STEPS},
     tables::{build_srol_k, srol, sror},
-    util::{canonical, extend_hashes},
-    NtHashError, Result,
+    util::{canonical, extend_canonical, extend_hashes},
+    NtHashError, ReadHasher, Result,
 };
 
 /// Rolling hash over a *fixed‑width* window that the caller rolls manually.
@@ -118,6 +118,64 @@ impl BlindNtHash {
         );
         self.pos += 1;
         true
+    }
+
+    /// Feed a chunk, calling `emit(position, hashes)` once per incoming byte.
+    /// The current window is excluded, just as in a loop of [`roll`](Self::roll)
+    /// calls. An empty chunk leaves the hasher untouched.
+    ///
+    /// Long clean chunks can use SIMD once the previous window has slid out.
+    /// Subsequent rolls, backward rolls and peeks use the final window.
+    ///
+    /// ```
+    /// # use nthash_rs::BlindNtHash;
+    /// let mut h = BlindNtHash::new(b"ACGT", 4, 1, 0)?;
+    /// let mut positions = Vec::new();
+    /// h.roll_many(b"TGCA", |pos, _| positions.push(pos));
+    /// assert_eq!(positions, [1, 2, 3, 4]);
+    /// # Ok::<(), nthash_rs::NtHashError>(())
+    /// ```
+    pub fn roll_many(&mut self, incoming: &[u8], mut emit: impl FnMut(isize, &[u64])) {
+        let k = self.k as usize;
+        let mut tail = incoming;
+        if incoming.len() >= k + MIN_SIMD_STEPS && ReadHasher::supports_long_run(self.k) {
+            // The first k rolls bridge the ring buffer and the new slice.
+            for &byte in &incoming[..k] {
+                self.roll(byte);
+                emit(self.pos, &self.hashes);
+            }
+            tail = &incoming[k..];
+            if self.can_restart(incoming) {
+                let pos = self.pos;
+                let batch = ReadHasher::new(self.k).expect("validated k");
+                batch
+                    .hash_reads(&[&incoming[1..]], |_, i, hash| {
+                        extend_canonical(hash, k as u32, &mut self.hashes);
+                        emit(pos + 1 + i as isize, &self.hashes);
+                    })
+                    .expect("chunk contains a full window");
+                let last = &incoming[tail.len()..];
+                self.window.clear();
+                self.window.extend(last.iter().copied());
+                self.fwd_hash = base_forward_hash(last, self.k);
+                self.rev_hash = base_reverse_hash(last, self.k);
+                self.pos += tail.len() as isize;
+                return;
+            }
+        }
+        for &byte in tail {
+            self.roll(byte);
+            emit(self.pos, &self.hashes);
+        }
+    }
+
+    // The blind roll accepts arbitrary bytes. Even when the remaining slice
+    // is clean, an earlier non-base can affect the current rolling state.
+    // Restart lanes only when both strands agree with a fresh initialization.
+    fn can_restart(&self, seq: &[u8]) -> bool {
+        base_run_len(seq) == seq.len()
+            && self.fwd_hash == base_forward_hash(seq, self.k)
+            && self.rev_hash == base_reverse_hash(seq, self.k)
     }
 
     /// Slide the window backward by one base, feeding `char_in` at the front.
@@ -284,48 +342,42 @@ impl<'a> BlindNtHashIter<'a> {
     /// [`NtHashIter::for_each_hash`](crate::kmer::NtHashIter::for_each_hash).
     #[inline]
     pub fn for_each_hash<F: FnMut(usize, &[u64])>(mut self, mut f: F) {
-        if self.first {
-            self.first = false;
-            f(self.hasher.pos() as usize, self.hasher.hashes());
-        }
-        while (self.hasher.pos() as usize) < self.end {
-            let cur = self.hasher.pos() as usize;
-            let incoming = self.seq[cur + self.hasher.k as usize];
-            self.hasher.roll(incoming);
-            f(self.hasher.pos() as usize, self.hasher.hashes());
-        }
+        let k = self.hasher.k as u32;
+        let mut hashes = std::mem::take(&mut self.hasher.hashes);
+        self.for_each_canonical(|pos, hash| {
+            extend_canonical(hash, k, &mut hashes);
+            f(pos, &hashes);
+        });
     }
 
-    /// Drive the hasher to completion, invoking `f(pos, canonical_hash)` for each
-    /// window — the **fastest** streaming path.
-    ///
-    /// Because the iterator owns the sequence, it reads the outgoing base
-    /// straight from `seq` instead of the ring-buffer window, and computes the
-    /// canonical hash directly from the rolling state — bypassing both the
-    /// `VecDeque` window and the per-window `extend_hashes` + heap buffer that
-    /// [`for_each_hash`](Self::for_each_hash) pays. Yields exactly one hash per
-    /// window (the `num_hashes = 1` case).
+    /// Emit one canonical hash per remaining window. Long clean slices can use
+    /// SIMD. The scalar path reads both bases directly from the input, keeping
+    /// the original blind rolling semantics even for ambiguous bytes.
     #[inline]
-    pub fn for_each_canonical<F: FnMut(usize, u64)>(mut self, mut f: F) {
-        let seq = self.seq;
-        let end = self.end;
-        let k = self.hasher.k as usize;
-        if self.first {
-            self.first = false;
-            f(
-                self.hasher.pos as usize,
-                canonical(self.hasher.fwd_hash, self.hasher.rev_hash),
-            );
+    pub fn for_each_canonical<F: FnMut(usize, u64)>(self, mut f: F) {
+        let h = &self.hasher;
+        let pos = h.pos as usize;
+        let k = h.k as usize;
+        let seq = &self.seq[pos..];
+        if self.end - pos >= MIN_SIMD_STEPS
+            && ReadHasher::supports_long_run(h.k)
+            && h.can_restart(seq)
+        {
+            let start = pos + usize::from(!self.first);
+            let batch = ReadHasher::new(h.k).expect("validated k");
+            batch
+                .hash_reads(&[&self.seq[start..]], |_, i, hash| f(start + i, hash))
+                .expect("remaining sequence contains a full window");
+            return;
         }
-        let h = &mut self.hasher;
-        while (h.pos as usize) < end {
-            let cur = h.pos as usize;
-            let char_out = seq[cur];
-            let char_in = seq[cur + k];
-            h.fwd_hash = next_forward_hash(&h.srol_k, h.fwd_hash, char_out, char_in);
-            h.rev_hash = next_reverse_hash(&h.srol_k, h.rev_hash, char_out, char_in);
-            h.pos += 1;
-            f(h.pos as usize, canonical(h.fwd_hash, h.rev_hash));
+        let (mut fw, mut rv) = (h.fwd_hash, h.rev_hash);
+        if self.first {
+            f(pos, canonical(fw, rv));
+        }
+        for (i, (&out, &inc)) in seq.iter().zip(&seq[k..]).enumerate() {
+            fw = next_forward_hash(&h.srol_k, fw, out, inc);
+            rv = next_reverse_hash(&h.srol_k, rv, out, inc);
+            f(pos + i + 1, canonical(fw, rv));
         }
     }
 }
@@ -380,6 +432,15 @@ impl Iterator for BlindNtHashCanonicalIter<'_> {
             h.pos += 1;
         }
         Some((h.pos as usize, canonical(h.fwd_hash, h.rev_hash)))
+    }
+
+    #[inline]
+    fn fold<B, F: FnMut(B, Self::Item) -> B>(self, init: B, mut f: F) -> B {
+        let mut acc = Some(init);
+        self.inner.for_each_canonical(|pos, hash| {
+            acc = Some(f(acc.take().unwrap(), (pos, hash)));
+        });
+        acc.unwrap()
     }
 
     #[inline]

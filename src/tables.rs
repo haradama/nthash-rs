@@ -11,7 +11,7 @@
 //! with: [`RollConsts`] for input gated to valid bases, and [`build_srol_k`]
 //! for input that may contain arbitrary bytes.
 
-use crate::constants::{ASCII_SIZE, CP_OFF, MS_TAB_31L, MS_TAB_33R, SEED_N, SEED_TAB};
+use crate::constants::{ASCII_SIZE, CP_OFF, MS_TAB_31L, MS_TAB_33R, SEED_TAB};
 
 /// Period of [`srol_table`] in its rotation argument: the two halves rotate
 /// independently with the lengths of their tables, which are coprime, so the
@@ -99,14 +99,19 @@ pub fn srol_table(c: u8, d: u32) -> u64 {
 pub fn build_srol_k(k: u16) -> Box<[u64; ASCII_SIZE]> {
     let d = k as u32;
     let mut t = Box::new([0u64; ASCII_SIZE]);
-    for (c, slot) in t.iter_mut().enumerate() {
-        if SEED_TAB[c] != SEED_N {
-            *slot = srol_table(c as u8, d);
-        }
+    // Each seed is shared by both cases and its complement's masked index.
+    for (base, complement) in [(b'A', b'T'), (b'C', b'G'), (b'G', b'C'), (b'T', b'A')] {
+        let value = srol_table(base, d);
+        t[base as usize] = value;
+        t[base.to_ascii_lowercase() as usize] = value;
+        t[(complement & CP_OFF) as usize] = value;
     }
+    t[b'U' as usize] = t[b'T' as usize];
+    t[b'u' as usize] = t[b'T' as usize];
+    t[(b'U' & CP_OFF) as usize] = t[(b'T' & CP_OFF) as usize];
     debug_assert!(
         (0..ASCII_SIZE).all(|c| t[c] == srol_table(c as u8, d)),
-        "SEED_TAB and MS_TAB_* disagree on which bytes are bases"
+        "rolling table differs from srol_table"
     );
     t
 }
@@ -203,6 +208,16 @@ impl RollConsts {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn blind_table_matches_every_byte_over_one_period() {
+        for k in 1..=SROL_PERIOD {
+            let table = build_srol_k(k as u16);
+            for (byte, &value) in table.iter().enumerate() {
+                assert_eq!(value, srol_table(byte as u8, k), "k={k}, byte={byte}");
+            }
+        }
+    }
 
     #[test]
     fn srol_boundaries() {
